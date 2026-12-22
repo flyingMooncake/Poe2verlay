@@ -28,7 +28,7 @@ internal sealed class TrayApp : ApplicationContext
     readonly OcrScanner? _ocr;
     readonly string _ocrError;
     List<string> _leagues = new();
-    Keys _scanKey, _itemKey, _autoKey, _runStartKey, _runEndKey, _windowKey, _stashKey, _sessionKey, _shotKey, _browserKey;
+    Keys _scanKey, _itemKey, _autoKey, _runStartKey, _runEndKey, _windowKey, _stashKey, _sessionKey, _shotKey, _browserKey, _reforgeKey;
 
     bool _scanning, _loading, _inventoryScanning, _cancelInventory, _verifying, _shooting;
     RectangleF _scanBounds;
@@ -48,11 +48,11 @@ internal sealed class TrayApp : ApplicationContext
     // Trade site: price checks of what poe.ninja doesn't price, and the trade browser overlay.
     TradeChecker? _trade;
     TradeBrowserForm? _browser;
-    string? _lastTradeUrl;
-    bool _lastTradeOpened;
+    /// <summary>The last price check's search that the browser was opened on: next time it just comes back.</summary>
+    string? _openedTradeUrl;
     int _tradeCheck;
-    /// <summary>The user closed the price label (click, Esc, mouse moved away): a trade result coming later stays hidden.</summary>
-    bool _itemDismissed;
+    PricePanel? _panel;
+    PanelWatch _panelWatch = new(default);
     Task<BuildProfile?>? _build;
     string _buildLink = "";
     DateTime _buildLoaded;
@@ -95,7 +95,7 @@ internal sealed class TrayApp : ApplicationContext
         _verifyTimer.Start();
         _rumourTimer.Tick += async (_, _) => await RumourTickAsync();
         _rumourTimer.Start();
-        _sessionTimer.Tick += (_, _) => _session.Tick(GameWindow.ForegroundPoe() != IntPtr.Zero, _s.SessionIdleSeconds);
+        _sessionTimer.Tick += (_, _) => _session.Tick(GameWindow.ForegroundPoe() != IntPtr.Zero || PanelOpen, _s.SessionIdleSeconds);
         _sessionTimer.Start();
         _clientLog.AreaChanged += area =>
         {
@@ -110,6 +110,7 @@ internal sealed class TrayApp : ApplicationContext
     }
 
     string CurrentLeague => !string.IsNullOrEmpty(_s.League) ? _s.League : _leagues.FirstOrDefault() ?? "";
+    string? _leagueChanged;
 
     async Task InitAsync()
     {
@@ -127,6 +128,15 @@ internal sealed class TrayApp : ApplicationContext
             _s.League = _leagues[0];
             _s.Save();
         }
+        else if (_leagues.Count > 0 && !_leagues.Contains(_s.League))
+        {
+            // The league ended (poe.ninja lists only the running ones, the new challenge league first): follow it.
+            var ended = _s.League;
+            _s.League = _leagues[0];
+            _s.Save();
+            Log.Write($"league {ended} ended, now {_s.League}");
+            _leagueChanged = $"{ended} ended: prices and trade now from {_s.League}";
+        }
 
         var ocrNote = _ocr == null ? "\n" + _ocrError : "";
         if (string.IsNullOrEmpty(CurrentLeague))
@@ -135,7 +145,7 @@ internal sealed class TrayApp : ApplicationContext
             return;
         }
 
-        Balloon($"League: {CurrentLeague}\n{_s.ScanHotkey} = price choices on screen, {_s.ItemHotkey} = item under cursor\n{_s.RunStartHotkey} / {_s.RunEndHotkey} = start / finish run (inventory open)" + ocrNote,
+        Balloon((_leagueChanged != null ? _leagueChanged + "\n" : "") + $"League: {CurrentLeague}\n{_s.ScanHotkey} = price choices on screen, {_s.ItemHotkey} = item under cursor\n{_s.RunStartHotkey} / {_s.RunEndHotkey} = start / finish run (inventory open)" + ocrNote,
             _ocr == null ? ToolTipIcon.Warning : ToolTipIcon.Info);
 
         var loading = LoadPricesAsync(force: false);
@@ -223,6 +233,7 @@ internal sealed class TrayApp : ApplicationContext
         _sessionKey = Hotkey.Parse(_s.SessionHotkey);
         _shotKey = Hotkey.Parse(_s.ScreenshotHotkey);
         _browserKey = Hotkey.Parse(_s.TradeBrowserHotkey);
+        _reforgeKey = Hotkey.Parse(_s.ReforgeHotkey);
     }
 
     /// <summary>Hotkey compare where the numpad digits count as the normal digits (Ctrl+0 either way).</summary>
@@ -240,8 +251,7 @@ internal sealed class TrayApp : ApplicationContext
         if ((key & Keys.KeyCode) == Keys.Escape)
         {
             if (_inventoryScanning) _cancelInventory = true;
-            _itemDismissed = true;
-            if (_overlay.Visible) _overlay.BeginInvoke(HideOverlay);
+            if (_overlay.Visible || PanelOpen) _overlay.BeginInvoke(HideOverlay);
             return false;
         }
 
@@ -254,9 +264,16 @@ internal sealed class TrayApp : ApplicationContext
             return true;
         }
         if (_settingsForm != null && foreground == _settingsForm.Handle) return false;
+        // The price check panel has the keyboard: only the trade browser (for its search) can be opened from it.
+        if (PanelOpen && foreground == _panel!.Handle)
+        {
+            if (!Is(key, _browserKey)) return false;
+            _overlay.BeginInvoke(ToggleBrowser);
+            return true;
+        }
         if (_s.HotkeysOnlyInGame && !GameWindow.IsPoe(foreground)) return false;
 
-        var ours = new[] { _scanKey, _itemKey, _autoKey, _runStartKey, _runEndKey, _windowKey, _stashKey, _sessionKey, _shotKey, _browserKey }.Any(h => Is(key, h));
+        var ours = new[] { _scanKey, _itemKey, _autoKey, _runStartKey, _runEndKey, _windowKey, _stashKey, _sessionKey, _shotKey, _browserKey, _reforgeKey }.Any(h => Is(key, h));
         if (_inventoryScanning) return ours; // swallow, but don't start anything mid-scan
 
         if (Is(key, _runStartKey))
@@ -292,6 +309,11 @@ internal sealed class TrayApp : ApplicationContext
         if (Is(key, _browserKey))
         {
             _overlay.BeginInvoke(ToggleBrowser);
+            return true;
+        }
+        if (Is(key, _reforgeKey))
+        {
+            _overlay.BeginInvoke(ToggleReforge);
             return true;
         }
 
@@ -339,6 +361,7 @@ internal sealed class TrayApp : ApplicationContext
         if (_shooting || _scanning) return;
         var windows = new List<IntPtr> { _overlay.Handle };
         if (_inventoryForm is { IsHandleCreated: true, Visible: true } form) windows.Add(form.Handle);
+        if (PanelOpen) windows.Add(_panel!.Handle);
         var area = ScanArea();
         Bitmap bmp;
         _shooting = true;
@@ -498,14 +521,14 @@ internal sealed class TrayApp : ApplicationContext
     async Task AutoTickAsync()
     {
         if (!_s.AutoScan || _scanning || _shooting || GameWindow.ForegroundPoe() == IntPtr.Zero) return;
-        if (_overlay.Visible && _kind is OverlayKind.Scan or OverlayKind.Item or OverlayKind.Message or OverlayKind.Rumours or OverlayKind.Report) return;
+        if (PanelOpen || _overlay.Visible && _kind is OverlayKind.Scan or OverlayKind.Item or OverlayKind.Message or OverlayKind.Rumours or OverlayKind.Report) return;
         await ScanAsync(manual: false);
     }
 
     async Task ItemCheckAsync()
     {
         var cursor = Cursor.Position;
-        // Ctrl+Alt+C adds the mod tiers, but the Alt also flashes the ground item labels: off unless asked for.
+        // Ctrl+Alt+C adds the mod tiers and roll ranges; the Alt also flashes the ground item labels (a setting).
         var text = await ItemText.CopyHoveredItemAsync(advanced: _s.ItemAdvancedCopy);
         var item = text == null ? null : ItemText.Parse(text);
         if (item == null)
@@ -519,22 +542,18 @@ internal sealed class TrayApp : ApplicationContext
         var area = Screen.FromPoint(cursor).Bounds;
         var seconds = _s.OverlaySeconds > 0 ? _s.OverlaySeconds : 15;
 
-        // Magic / rare gear: graded by its valuable mods first. Garbage and low grades get no search.
+        // Magic / rare gear: graded by its valuable mods first.
         var tradeItem = TradeItem.Parse(text!);
-        ItemGrade? grade = null;
-        if (tradeItem != null && ItemGrader.Applies(tradeItem))
+        var grade = tradeItem != null && ItemGrader.Applies(tradeItem) ? ItemGrader.Grade(tradeItem) : null;
+        if (grade != null && !_s.TradePriceCheck)
         {
-            grade = ItemGrader.Grade(tradeItem);
-            if (grade.Garbage || !_s.TradePriceCheck || !ItemGrade.AtLeast(grade.Grade, _s.TradeSearchFromGrade))
-            {
-                ShowOverlay(area, new[] { LabelBuilder.ForGrade(cursor, item.Name, grade, tradeItem.Category, _s) }, OverlayKind.Item, seconds);
-                _itemCursor = cursor;
-                return;
-            }
+            ShowOverlay(area, new[] { LabelBuilder.ForGrade(cursor, item.Name, grade, tradeItem!.Category) }, OverlayKind.Item, seconds);
+            _itemCursor = cursor;
+            return;
         }
 
         // Currency, fragments, runes...: poe.ninja's exchange prices are real trades. Uniques (poe.ninja only sees
-        // listings) and everything poe.ninja doesn't price get a search on the trade site too.
+        // listings) and everything poe.ninja doesn't price are checked on the trade site, in the panel.
         var search = _s.TradePriceCheck && tradeItem != null && (grade != null || entry == null || entries!.Any(e => e.IsUnique));
         if (!search)
         {
@@ -547,38 +566,81 @@ internal sealed class TrayApp : ApplicationContext
             _itemCursor = cursor;
             return;
         }
+        if (entry == null && tradeItem!.Category.Length == 0 && !tradeItem.IsUnique && !tradeItem.IsGem && await CurrencyCheckAsync(cursor, item, seconds)) return;
+        await PanelCheckAsync(cursor, tradeItem!, grade, entry, seconds);
+    }
 
+    /// <summary>Currency without a poe.ninja price: the trade site's bulk exchange. False = not an exchange item.</summary>
+    async Task<bool> CurrencyCheckAsync(Point cursor, ParsedItem item, int seconds)
+    {
+        if (_db is not { } db)
+        {
+            ShowMessageAt(cursor, item.Name, _loading ? "downloading prices from poe.ninja\u2026" : "prices not loaded yet");
+            return true;
+        }
         var check = ++_tradeCheck;
-        _itemDismissed = false;
-        ShowOverlay(area, new[] { LabelBuilder.ForTrade(cursor, item.Name, entry, _db, _s, null, null, grade) }, OverlayKind.Item, 0);
-        _itemCursor = cursor;
-
-        TradeResult? result = null;
-        string? error = null;
+        ShowMessageAt(cursor, item.Name, "not on poe.ninja, asking the trade site\u2026", seconds: 30);
+        bool Gone() => check != _tradeCheck || !_overlay.Visible || _kind != OverlayKind.Message; // closed, or something else is up
         try
         {
-            result = await Trade().PriceCheckAsync(tradeItem!, CurrentLeague, await BuildAsync(), _s, DivineOf, grade);
-            _lastTradeUrl = result.Url;
-            _lastTradeOpened = false;
-        }
-        catch (TradeException ex)
-        {
-            error = ex.Message.Contains("browser check", StringComparison.Ordinal) && !string.IsNullOrEmpty(_s.TradeBrowserHotkey)
-                ? $"pathofexile.com wants a browser check: press {_s.TradeBrowserHotkey}, pass it, close it and try again"
-                : ex.Message;
+            var quote = await Trade().ExchangeAsync(item.Name, CurrentLeague, DivineOf);
+            if (quote == null) return Gone();
+            if (Gone()) return true;
+            if (quote.Sellers == 0) ShowMessageAt(cursor, item.Name, "no price: not on poe.ninja, nobody sells it on the trade site", seconds: 6);
+            else
+            {
+                ShowOverlay(Screen.FromPoint(cursor).Bounds, new[] { LabelBuilder.ForQuote(cursor, item.Name, quote, item.Stack, db, _s) }, OverlayKind.Item, seconds);
+                _itemCursor = cursor;
+            }
         }
         catch (Exception ex)
         {
-            error = "trade search failed (see log)";
-            Log.Write("trade price check: " + ex);
+            Log.Write("currency check: " + ex.Message);
+            if (!Gone()) ShowMessageAt(cursor, item.Name, ex is TradeException ? ex.Message : "the price check failed (see the log)", seconds: 6);
         }
-
-        // Another check started, or the label was closed (mouse moved away, click, Esc) while searching.
-        // Another check started, the user closed the label, or the game isn't in front any more. A label hidden only
-        // because the focus flickered while searching comes back with the result.
-        if (check != _tradeCheck || _itemDismissed || GameWindow.ForegroundPoe() == IntPtr.Zero) return;
-        ShowOverlay(area, new[] { LabelBuilder.ForTrade(cursor, item.Name, entry, _db, _s, result, error, grade) }, OverlayKind.Item, seconds);
+        return true;
     }
+
+    /// <summary>
+    /// The price check panel: the item's mods as filters, searched right away with the valuable ones. Garbage and items
+    /// under the grade set in the settings wait for the Search button, except skill amulets (their price is in the
+    /// granted skill, which only the market can tell).
+    /// </summary>
+    async Task PanelCheckAsync(Point cursor, TradeItem item, ItemGrade? grade, PriceEntry? entry, int seconds)
+    {
+        var game = GameWindow.ForegroundPoe();
+        var client = GameWindow.ClientRect(game) ?? Screen.FromPoint(cursor).Bounds;
+        HideOverlay();
+        var panel = _panel ??= NewPanel();
+        var ninja = entry != null && _db != null ? "poe.ninja: " + Fmt.Price(entry.Divine, _db, _s) + (entry.IsUnique ? "  (listings)" : "") : null;
+        var check = ++_tradeCheck;
+        panel.Open(game, client, cursor, item.Name, item.IsGem ? "Gem" : item.Rarity, ninja, _db);
+        _panelWatch = new PanelWatch(cursor);
+        _clickWatcher ??= NewClickWatcher();
+        try
+        {
+            var made = await Trade().CreateAsync(item, await BuildAsync(), _s, grade);
+            if (check != _tradeCheck || !panel.Visible) return;
+            panel.SetCheck(made);
+            if (grade == null || item.GrantedSkill != null || ItemGrade.AtLeast(grade.Grade, _s.TradeSearchFromGrade)) await panel.SearchAsync(adjust: true);
+            else panel.SetNote(grade.Garbage ? null : $"not searched: under grade {_s.TradeSearchFromGrade}", Palette.Dim);
+        }
+        catch (Exception ex)
+        {
+            if (ex is not TradeException) Log.Write("price check: " + ex);
+            if (check == _tradeCheck) panel.SetNote(ex is TradeException ? ex.Message : "the price check failed (see the log)", Palette.Warn);
+        }
+        if (check == _tradeCheck) _panelWatch.HideAt = DateTime.UtcNow.AddSeconds(seconds);
+    }
+
+    PricePanel NewPanel()
+    {
+        var panel = new PricePanel(Trade(), _s, () => CurrentLeague, DivineOf);
+        panel.OpenBrowser += ToggleBrowser;
+        return panel;
+    }
+
+    bool PanelOpen => _panel is { Visible: true };
 
     double? DivineOf(string currency) => _matcher?.Lookup(currency)?.FirstOrDefault(e => !e.IsUnique)?.Divine;
 
@@ -636,10 +698,11 @@ internal sealed class TrayApp : ApplicationContext
             browser.HideToGame();
             return;
         }
+        var url = _panel?.Url is { } search && search != _openedTradeUrl ? search : null;
+        _openedTradeUrl = url ?? _openedTradeUrl;
+        var game = PanelOpen ? _panel!.Game : IntPtr.Zero;
         HideOverlay();
-        var url = _lastTradeUrl != null && !_lastTradeOpened ? _lastTradeUrl : null;
-        _lastTradeOpened = true;
-        _ = browser.ShowBrowserAsync(url);
+        _ = browser.ShowBrowserAsync(url, game);
     }
 
     // ---------------------------------------------------------------- runs
@@ -923,6 +986,27 @@ internal sealed class TrayApp : ApplicationContext
             ShowOverlay(area, Array.Empty<OverlayLabel>(), OverlayKind.Report, 15, panel: panel);
     }
 
+    bool _reforgeShown;
+
+    /// <summary>The Reforging Bench deals that pay now, as an overlay panel; the hotkey again closes it.</summary>
+    void ToggleReforge()
+    {
+        if (_reforgeShown && _overlay.Visible && _kind == OverlayKind.Report)
+        {
+            _reforgeShown = false;
+            HideOverlay();
+            return;
+        }
+        if (_db == null)
+        {
+            ShowMessage("Prices not loaded yet", _loading ? "downloading prices from poe.ninja\u2026" : null);
+            return;
+        }
+        var area = ScanArea();
+        ShowOverlay(area, Array.Empty<OverlayLabel>(), OverlayKind.Report, 0, panel: ReportPanels.Reforge(_db, _s, area));
+        _reforgeShown = true;
+    }
+
     // ---------------------------------------------------------------- expedition rumours
 
     /// <summary>
@@ -939,7 +1023,7 @@ internal sealed class TrayApp : ApplicationContext
         }
         if (!_s.ExpeditionRumours || _ocr == null || _rumourBusy || _scanning || _inventoryScanning) return;
         var showing = _overlay.Visible && _kind == OverlayKind.Rumours;
-        if (_overlay.Visible && !showing) return; // a price label or message is up
+        if (PanelOpen || _overlay.Visible && !showing) return; // a price check or message is up
         var hwnd = GameWindow.ForegroundPoe();
         if (hwnd == IntPtr.Zero || !_clientLog.MapDevicePossible)
         {
@@ -1064,14 +1148,12 @@ internal sealed class TrayApp : ApplicationContext
     void ShowOverlay(Rectangle area, IReadOnlyList<OverlayLabel> labels, OverlayKind kind, int seconds,
         IReadOnlyList<RectangleF>? obstacles = null, IReadOnlyList<OverlayBar>? bars = null, OverlayPanel? panel = null)
     {
+        _reforgeShown = false;
+        _panel?.Dismiss();
         _overlay.ShowLabels(area, labels, obstacles, bars, panel);
         // Clicking a reward means it was picked: the bars go away. Messages just time out.
         if (kind is OverlayKind.Scan or OverlayKind.Auto or OverlayKind.Item or OverlayKind.Rumours or OverlayKind.Report)
-            _clickWatcher ??= new ClickWatcher(() => _overlay.BeginInvoke(() =>
-            {
-                _itemDismissed = true;
-                HideOverlay();
-            }));
+            _clickWatcher ??= NewClickWatcher();
         else
             StopClickWatcher();
         _kind = kind;
@@ -1086,11 +1168,18 @@ internal sealed class TrayApp : ApplicationContext
         ShowOverlay(a, new[] { LabelBuilder.Message(anchor, title, detail) }, OverlayKind.Message, seconds);
     }
 
-    void ShowMessageAt(Point cursor, string title, string? detail)
+    void ShowMessageAt(Point cursor, string title, string? detail, int seconds = 3)
     {
         var anchor = new RectangleF(cursor.X + 12, cursor.Y - 12, 8, 24);
-        ShowOverlay(Screen.FromPoint(cursor).Bounds, new[] { LabelBuilder.Message(anchor, title, detail) }, OverlayKind.Message, 3);
+        ShowOverlay(Screen.FromPoint(cursor).Bounds, new[] { LabelBuilder.Message(anchor, title, detail) }, OverlayKind.Message, seconds);
     }
+
+    /// <summary>A click anywhere closes what is shown, except on the price check panel itself.</summary>
+    ClickWatcher NewClickWatcher() => new(at =>
+    {
+        if (PanelOpen && _panel!.Bounds.Contains(at)) return;
+        _overlay.BeginInvoke(HideOverlay);
+    });
 
     void StopClickWatcher()
     {
@@ -1101,13 +1190,22 @@ internal sealed class TrayApp : ApplicationContext
     void HideOverlay()
     {
         StopClickWatcher();
+        _reforgeShown = false;
         if (_overlay.Visible) _overlay.Hide();
+        _panel?.Dismiss();
         _kind = OverlayKind.None;
         _hideAt = DateTime.MaxValue;
     }
 
     void Watchdog()
     {
+        if (PanelOpen)
+        {
+            var front = Native.GetForegroundWindow(); // zero while the focus moves between windows
+            var elsewhere = front != IntPtr.Zero && front != _panel!.Handle && !GameWindow.IsPoe(front);
+            var c = Cursor.Position;
+            if (elsewhere || _panelWatch.Done(DateTime.UtcNow, c, _panel!.Bounds, Screen.FromPoint(c).Bounds.Height / 1080.0, _panel.Used, _panel.Editing)) HideOverlay();
+        }
         if (!_overlay.Visible) return;
         if (DateTime.UtcNow >= _hideAt) { HideOverlay(); return; }
 
@@ -1120,11 +1218,7 @@ internal sealed class TrayApp : ApplicationContext
             var c = Cursor.Position;
             var dx = c.X - _itemCursor.X;
             var dy = c.Y - _itemCursor.Y;
-            if (dx * dx + dy * dy > 220 * 220)
-            {
-                _itemDismissed = true;
-                HideOverlay();
-            }
+            if (dx * dx + dy * dy > 220 * 220) HideOverlay();
         }
     }
 
@@ -1193,6 +1287,7 @@ internal sealed class TrayApp : ApplicationContext
             menu.Items.Add($"Start farming session   ({_s.SessionHotkey})", null, (_, _) => ToggleSession());
         }
         menu.Items.Add($"Run report   ({_s.InventoryWindowHotkey})", null, (_, _) => ToggleInventoryWindow());
+        menu.Items.Add($"Reforge profits   ({_s.ReforgeHotkey})", null, (_, _) => ToggleReforge());
         menu.Items.Add($"Stash value window   (scan a tab: {_s.StashHotkey})", null, (_, _) => ToggleStashWindow());
         var runs = new ToolStripMenuItem("Runs");
         runs.DropDownItems.Add(new ToolStripMenuItem(_runs.Start != null
@@ -1288,6 +1383,8 @@ internal sealed class TrayApp : ApplicationContext
         if (old.RumourSheet != _s.RumourSheet) _ = RumourBook.RefreshAsync(_s.RumourSheet, force: true);
         if (old.BuildProfileUrl != _s.BuildProfileUrl) _build = null;
         if (_browser != null) _ = _browser.ApplySettingsAsync(_s);
+        _panel?.Dispose(); // the next price check makes one with the new settings
+        _panel = null;
         if (old.League != _s.League || old.IncludeUniques != _s.IncludeUniques)
         {
             _db = null;
@@ -1319,6 +1416,7 @@ internal sealed class TrayApp : ApplicationContext
         _inventoryForm?.Dispose();
         _stashForm?.Dispose();
         _browser?.Dispose();
+        _panel?.Dispose();
         _trade?.Dispose();
         _watchdog.Stop();
         _autoTimer.Stop();

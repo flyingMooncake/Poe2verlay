@@ -136,6 +136,10 @@ internal static partial class ItemGrader
     static double? BestRoll(string category, string key) =>
         Best.TryGetValue(category, out var mods) && mods.TryGetValue(key, out var best) && best > 0 ? best : null;
 
+    /// <summary>Share of the best roll this mod can have on this kind of item; null = unknown.</summary>
+    public static double? RollShare(string category, TradeMod mod) =>
+        mod.Values.Length > 0 && mod.Values[0] > 0 && BestRoll(category, mod.Key) is { } best ? Math.Min(1, mod.Values[0] / best) : null;
+
     /// <summary>
     /// How good a roll is, 1 = the best roll of that mod on this kind of item (a sanctified roll can go over).
     /// Not in the table: from the Ctrl+Alt+C tier (T1 = the best), or an average guess.
@@ -161,7 +165,7 @@ internal static partial class ItemGrader
     /// <summary>Universal mods that buyers chase on their own; life, ES and resistances only add to an item.</summary>
     static bool KeyUniversal(string key) =>
         key.Contains("Movement Speed", StringComparison.Ordinal) || key.Contains("Spirit", StringComparison.Ordinal) ||
-        key.Contains("Rarity of Items", StringComparison.Ordinal);
+        key.Contains("Rarity of Items", StringComparison.Ordinal) || key.StartsWith("Grants Skill", StringComparison.Ordinal);
 
     /// <summary>The mod an item of this kind is bought for; without it the item is at most a B.</summary>
     static Regex? Essential(string category) => category switch
@@ -187,7 +191,7 @@ internal static partial class ItemGrader
         var totalRes = 0.0;
         foreach (var mod in item.Mods)
         {
-            if (mod.Group is "rune" or "enchant" or "implicit" || mod.Values.Length == 0 || mod.Values[0] < 0) continue;
+            if (mod.Group is "rune" or "enchant" or "implicit" or TradeItem.SkillGroup || mod.Values.Length == 0 || mod.Values[0] < 0) continue;
 
             // Resistances are worth their total, not one by one.
             if (ResistanceRegex().Match(mod.Key) is { Success: true } res)
@@ -222,6 +226,10 @@ internal static partial class ItemGrader
             }
         }
 
+        // Absent / Lament / Portent Amulet: the skill it grants without reservation, worth more the higher its level (max 20).
+        if (item.GrantedSkill is { } skill)
+            candidates.Add(new GradedMod(skill, ModKind.Universal, 12, 12 * Factor(skill.Values[0] / 20)));
+
         // The build the item serves: the kind with the most value. The others don't combine with it.
         var dominant = new[] { ModKind.Minion, ModKind.Spell, ModKind.Attack }
             .Select(k => (Kind: k, Sum: candidates.Where(c => c.Kind == k || (k != ModKind.Minion && c.Kind == ModKind.PlayerDamage)).Sum(c => c.Score)))
@@ -236,7 +244,7 @@ internal static partial class ItemGrader
             if (fits) grade.Valuable.Add(c);
             else grade.Ignored.Add(c.Mod);
         }
-        grade.Type = dominant switch
+        grade.Type = item.GrantedSkill != null ? "skill amulet" : dominant switch
         {
             ModKind.Minion => "minion",
             ModKind.Spell => "spell",

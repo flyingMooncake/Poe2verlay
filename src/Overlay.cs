@@ -188,70 +188,68 @@ internal static class LabelBuilder
         };
         label.Lines.Add(new LabelLine { Text = title, Color = Palette.Text, Bold = true, Size = 0.9f });
         AddPriceLines(label, entry, variants, quantity, db, s, unitFirst: true);
+        if (Reforge.For(entry, db) is { } odds) AddReforgeLines(label, odds);
         return label;
     }
 
-    /// <summary>
-    /// Price check on the trade site: lowest to highest of the cheapest listings, the listings themselves, how many
-    /// match, and the filters used. <paramref name="trade"/> and <paramref name="error"/> null = still searching.
-    /// </summary>
-    public static OverlayLabel ForTrade(Point cursor, string title, PriceEntry? ninja, PriceDb? db, AppSettings s,
-        TradeResult? trade, string? error, ItemGrade? grade = null)
+    /// <summary>Currency that poe.ninja has no price for, with what it costs on the trade site.</summary>
+    public static OverlayLabel ForQuote(Point cursor, string title, CurrencyQuote quote, int quantity, PriceDb db, AppSettings s)
     {
         var label = new OverlayLabel
         {
             Anchor = new RectangleF(cursor.X + 12, cursor.Y - 12, 8, 24),
             HighlightAnchor = false,
-            Accent = Palette.Border,
+            Accent = ValueColor(quote.Divine * quantity),
         };
         label.Lines.Add(new LabelLine { Text = title, Color = Palette.Text, Bold = true, Size = 0.9f });
-        if (grade != null) AddGradeLines(label, grade);
-        if (ninja != null && db != null)
-            label.Lines.Add(new LabelLine { Text = "poe.ninja: " + Fmt.Price(ninja.Divine, db, s), Color = Palette.Dim, Size = 0.82f,
-                Tag = ninja.IsUnique ? "  (listings)" : null, TagColor = Palette.Dim });
-
-        if (error != null)
+        label.Lines.Add(new LabelLine { Text = "~ " + Fmt.Price(quote.Divine, db, s) + "  /buc", Color = Palette.Gold, Bold = true });
+        if (quantity > 1)
+            label.Lines.Add(new LabelLine { Text = $"stack {quantity} = {Fmt.Price(quote.Divine * quantity, db, s)}", Color = Palette.Text, Size = 0.85f });
+        var few = quote.Sellers < 10; // a handful of sellers ask whatever they like
+        label.Lines.Add(new LabelLine
         {
-            label.Lines.Add(new LabelLine { Text = "trade: " + error, Color = Palette.Warn, Size = 0.85f });
-            label.Accent = Palette.Warn;
-            return label;
-        }
-        if (trade == null)
-        {
-            label.Lines.Add(new LabelLine { Text = "searching the trade site…", Color = Palette.Dim, Size = 0.85f });
-            return label;
-        }
-
-        var known = trade.Prices.Where(p => p.Divine != null).Select(p => p.Divine!.Value).ToList();
-        if (trade.Total == 0)
-        {
-            label.Lines.Add(new LabelLine { Text = "trade: nothing listed like this", Color = Palette.Warn, Bold = true });
-        }
-        else if (known.Count > 0)
-        {
-            // Cheap things read better in exalted orbs.
-            var inEx = db is { ExaltedPerDivine: > 0 } && known.Max() < 0.5;
-            string One(double d) => inEx ? Fmt.Number(d * db!.ExaltedPerDivine) : Fmt.Number(d);
-            var unit = inEx ? " ex" : " div";
-            label.Lines.Add(new LabelLine { Text = $"trade: {One(known.Min())} → {One(known.Max())}{unit}", Color = Palette.Gold, Bold = true });
-            label.Lines.Add(new LabelLine { Text = string.Join(" · ", trade.Prices.Select(p => p.Divine is { } d ? One(d) : p.Raw)) + unit,
-                Color = Palette.Text, Size = 0.78f });
-            label.Accent = ValueColor(known.Min());
-        }
-
-        AddVerdict(label, trade, db, s);
-        var count = trade.Total > trade.Prices.Count ? $"{trade.Total} listed, the {trade.Prices.Count} cheapest above" : $"{trade.Total} listed";
-        label.Lines.Add(new LabelLine { Text = count, Color = Palette.Dim, Size = 0.78f });
-        foreach (var f in trade.Filters.Take(7)) label.Lines.Add(new LabelLine { Text = "• " + f, Color = Palette.Dim, Size = 0.75f });
-        if (trade.Dropped.Count > 0)
-            label.Lines.Add(new LabelLine { Text = "too few matches, searched without: " + string.Join(", ", trade.Dropped), Color = Palette.Warn, Size = 0.75f });
-        if (!string.IsNullOrEmpty(s.TradeBrowserHotkey))
-            label.Lines.Add(new LabelLine { Text = $"{s.TradeBrowserHotkey}: open this search in the trade browser", Color = Palette.Dim, Size = 0.75f });
+            Text = $"{(few ? "\u26a0 only " : "")}{quote.Sellers} seller{(quote.Sellers == 1 ? "" : "s")} on the trade site, from {Fmt.Price(quote.Cheapest, db, s)}{(few ? " – unreliable" : "  ·  not on poe.ninja")}",
+            Color = few ? Palette.Warn : Palette.Dim, Size = 0.82f,
+        });
         return label;
     }
 
-    /// <summary>A graded magic / rare item that isn't searched: garbage, or under the grade that gets a trade search.</summary>
-    public static OverlayLabel ForGrade(Point cursor, string title, ItemGrade grade, string category, AppSettings s)
+    /// <summary>
+    /// Reforging Bench: the cost of a roll, the outcomes worth twice that and how many rolls one of each pays for
+    /// (every other roll giving the cheapest outcome), then the same roll if every outcome were equally likely.
+    /// </summary>
+    static void AddReforgeLines(OverlayLabel label, ReforgeOdds odds)
+    {
+        string N(double v) => Fmt.Number(v);
+        label.Lines.Add(new LabelLine { Text = $"REFORGE 3 → 1 random {odds.Pool}  ·  {N(odds.Cost)} div a roll",
+            Color = Palette.Text, Bold = true, Size = 0.85f });
+        if (odds.Hits.Count == 0)
+        {
+            label.Lines.Add(new LabelLine { Text = $"nothing in the {odds.Outcomes} outcomes is worth twice a roll: don't", Color = Palette.Bad, Size = 0.8f });
+        }
+        foreach (var h in odds.Hits.Take(4))
+        {
+            var pays = double.IsPositiveInfinity(h.PaysFor) ? "even the worst outcome is worth a roll" : $"one pays for {N(Math.Floor(h.PaysFor))} rolls";
+            label.Lines.Add(new LabelLine { Text = $"  {h.Short} {N(h.Entry.Divine)} div  →  {pays}", Color = Palette.Gold, Size = 0.8f });
+        }
+        if (odds.Hits.Count > 0)
+        {
+            var every = (double)odds.Outcomes / odds.Hits.Count;
+            var edge = odds.EvenValue - odds.Cost;
+            label.Lines.Add(new LabelLine
+            {
+                Text = $"if all {odds.Outcomes} were equally likely: a hit every {N(every)} rolls, ~{N(odds.EvenValue)} div a roll ({(edge >= 0 ? "+" : "")}{N(edge)})",
+                Color = edge >= 0 ? Palette.Up : Palette.Down,
+                Size = 0.76f,
+            });
+        }
+        if (odds.CheapestInput is { } c && odds.Cost > 3 * c.Divine * 1.05)
+            label.Lines.Add(new LabelLine { Text = $"cheaper to roll with: {c.Name} {N(c.Divine)} div (3 = {N(3 * c.Divine)})", Color = Palette.Dim, Size = 0.76f });
+        label.Lines.Add(new LabelLine { Text = "odds aren't published: count your hits against the rolls above", Color = Palette.Dim, Size = 0.72f });
+    }
+
+    /// <summary>A graded magic / rare item, with the trade searches turned off.</summary>
+    public static OverlayLabel ForGrade(Point cursor, string title, ItemGrade grade, string category)
     {
         var label = new OverlayLabel
         {
@@ -269,33 +267,7 @@ internal static class LabelBuilder
             return label;
         }
         AddGradeLines(label, grade);
-        label.Lines.Add(new LabelLine { Text = $"not searched: under grade {s.TradeSearchFromGrade}", Color = Palette.Dim, Size = 0.75f });
         return label;
-    }
-
-    /// <summary>
-    /// SELL or VENDOR: the median of the cheapest listings like it against the threshold in chaos. The cheapest one
-    /// alone is often a mistake or a bait listing, the median of the cheapest ten is what it sells for.
-    /// </summary>
-    static void AddVerdict(OverlayLabel label, TradeResult trade, PriceDb? db, AppSettings s)
-    {
-        if (db is not { ChaosPerDivine: > 0 }) return;
-        var known = trade.Prices.Where(p => p.Divine != null).Select(p => p.Divine!.Value).OrderBy(v => v).ToList();
-        if (trade.Total == 0 || known.Count == 0)
-        {
-            label.Lines.Add(new LabelLine { Text = "VENDOR  \u00b7  nothing like it listed", Color = Palette.Bad, Bold = true, Size = 0.9f });
-            return;
-        }
-        var chaos = known[known.Count / 2] * db.ChaosPerDivine;
-        var sell = chaos >= s.SellAboveChaos;
-        label.Lines.Add(new LabelLine
-        {
-            Text = sell ? $"SELL  \u00b7  ~{Fmt.Number(chaos)} c" : $"VENDOR  \u00b7  ~{Fmt.Number(chaos)} c, under {Fmt.Number(s.SellAboveChaos)} c",
-            Color = sell ? Palette.Best : Palette.Bad,
-            Bold = true,
-            Size = 0.9f,
-        });
-        if (!sell) label.Accent = Palette.Bad;
     }
 
     /// <summary>"GRADE A · minion", then the mods that make it (T1 = best roll), then the ones that don't count.</summary>

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Drawing.Text;
 using System.Globalization;
+using System.Text.Json;
 
 namespace Poe2Verlay;
 
@@ -36,9 +37,14 @@ internal static class SelfTest
         if (mode == "--rumours") return await RumourTest(outDir, log, rest.Count > 1 ? rest[1] : null);
         if (mode == "--rumour-ocr") return await RumourOcrTest(outDir, log, rest.Skip(1).ToList());
         if (mode == "--trade-probe") return OnUiThread(() => TradeProbe(outDir, log));
-        if (mode == "--trade-check") return OnUiThread(() => TradeCheck(log, rest.Skip(1).ToList()));
+        if (mode == "--trade-check") return OnUiThread(() => TradeCheck(outDir, log, rest.Skip(1).ToList()));
+        if (mode == "--trade-exchange") return OnUiThread(() => TradeExchange(log, rest.Skip(1).ToList()));
+        if (mode == "--panel-test") return OnUiThread(() => PanelTest(outDir, log, rest.Skip(1).First()));
+        if (mode == "--trade-corpus") return OnUiThread(() => TradeCorpus(outDir, log, rest.Skip(1).ToList()));
         if (mode == "--trade-extension") return OnUiThread(() => TradeExtension(log));
+        if (mode == "--ninja-probe") return OnUiThread(() => NinjaProbe(log, rest.Count > 1 ? rest[1] : AppSettings.Load().BuildProfileUrl));
         if (mode == "--grade") return GradeItems(log, rest.Skip(1).ToList());
+        if (mode == "--reforge") return ReforgeTest(outDir, log, rest.Skip(1).ToList());
 
         try
         {
@@ -521,13 +527,41 @@ internal static class SelfTest
         }
     }
 
-    /// <summary>Real trade price checks of copied item texts (files), optionally with a poe.ninja build link.</summary>
-    static async Task<int> TradeCheck(StreamWriter log, List<string> args)
+    /// <summary>Opens a poe.ninja character page in a hidden WebView2 and logs the API calls the page makes.</summary>
+    static async Task<int> NinjaProbe(StreamWriter log, string url)
+    {
+        using var host = new Form { ShowInTaskbar = false, StartPosition = FormStartPosition.Manual, Location = new Point(-32000, -32000), Size = new Size(1280, 900) };
+        using var view = new Microsoft.Web.WebView2.WinForms.WebView2 { Dock = DockStyle.Fill };
+        host.Controls.Add(view);
+        host.Show();
+        var env = await TradeWeb.EnvironmentAsync();
+        await view.EnsureCoreWebView2Async(env);
+        var core = view.CoreWebView2;
+        core.AddWebResourceRequestedFilter("*poe.ninja/*", Microsoft.Web.WebView2.Core.CoreWebView2WebResourceContext.All,
+            Microsoft.Web.WebView2.Core.CoreWebView2WebResourceRequestSourceKinds.All);
+        core.WebResourceRequested += (_, e) =>
+        {
+            var u = e.Request.Uri;
+            if (u.Contains("/api/", StringComparison.Ordinal)) log.WriteLine($"request {e.Request.Method} {u}");
+        };
+        core.NavigationCompleted += (_, e) => log.WriteLine($"navigation done: ok={e.IsSuccess} status={e.HttpStatusCode} title={core.DocumentTitle}");
+        log.WriteLine("open " + url);
+        core.Navigate(url);
+        var end = DateTime.UtcNow.AddSeconds(40);
+        while (DateTime.UtcNow < end) await Task.Delay(500);
+        log.WriteLine("title at end: " + core.DocumentTitle);
+        return 0;
+    }
+
+    /// <summary>Real price checks of copied item texts (files) in the panel, optionally with a poe.ninja build link.</summary>
+    static async Task<int> TradeCheck(string outDir, StreamWriter log, List<string> args)
     {
         var settings = AppSettings.Load();
-        var league = string.IsNullOrEmpty(settings.League) ? "Forbidden Rites" : settings.League;
+        var league = string.IsNullOrEmpty(settings.League) ? "Standard" : settings.League;
         var link = args.FirstOrDefault(BuildProfile.IsLink);
-        var files = args.Where(a => !BuildProfile.IsLink(a)).ToList();
+        var search = !args.Remove("--no-search");
+        var findItself = args.Remove("--find-itself"); // a listed item must match a search for everything on it
+        args = args.SelectMany(a => Directory.Exists(a) ? Directory.GetFiles(a, "*.txt").Order() : new[] { a } as IEnumerable<string>).ToList();
         BuildProfile? build = null;
         if (link != null)
         {
@@ -536,31 +570,215 @@ internal static class SelfTest
         }
         var db = PriceCache.Load(league);
         var matcher = db == null ? null : new ItemMatcher(db);
-        double? DivineOf(string name) => matcher?.Lookup(name)?.FirstOrDefault()?.Divine;
+        double? DivineOf(string name) => matcher?.Lookup(name)?.FirstOrDefault(e => !e.IsUnique)?.Divine;
 
         using var trade = new TradeChecker();
+        using var panel = new PricePanel(trade, settings, () => league, DivineOf);
         var failed = 0;
-        foreach (var file in files)
+        foreach (var file in args.Where(a => !BuildProfile.IsLink(a)))
         {
             var item = TradeItem.Parse(File.ReadAllText(file));
-            log.WriteLine($"== {Path.GetFileName(file)}: {item?.Rarity} {item?.Name} / {item?.BaseType} [{item?.ItemClass} -> {item?.Category}]");
+            var name = Path.GetFileNameWithoutExtension(file);
+            log.WriteLine($"== {name}: {item?.Rarity} {item?.Name} / {item?.BaseType} [{item?.ItemClass} -> {item?.Category}]");
             if (item == null) { failed++; continue; }
-            foreach (var m in item.Mods) log.WriteLine($"   mod [{m.Group}] {m.Key} = {string.Join(",", m.Values)}");
             try
             {
                 var sw = Stopwatch.StartNew();
-                var r = await trade.PriceCheckAsync(item, league, build, settings, DivineOf);
-                log.WriteLine($"   {r.Total} listed, {sw.ElapsedMilliseconds} ms, {r.Url}");
-                log.WriteLine("   filters: " + string.Join(" | ", r.Filters) + (r.Dropped.Count > 0 ? "   dropped: " + string.Join(" | ", r.Dropped) : ""));
-                log.WriteLine("   prices: " + string.Join(", ", r.Prices.Select(p => p.Divine is { } d ? Fmt.Number(d) + " div" : p.Raw)));
+                var grade = ItemGrader.Applies(item) ? ItemGrader.Grade(item) : null;
+                panel.Open(IntPtr.Zero, new Rectangle(-12000, -12000, 1920, 1080), new Point(-10500, -11500), item.Name, item.IsGem ? "Gem" : item.Rarity, null, db);
+                panel.SetCheck(await trade.CreateAsync(item, build, settings, grade));
+                log.WriteLine($"   ready in {sw.ElapsedMilliseconds} ms");
+                if (findItself)
+                {
+                    var check = panel.Check!;
+                    check.Status = "any";
+                    foreach (var r in check.Rows) r.On = r.Id != null;
+                    var found = await trade.SearchAsync(check, league, adjust: false);
+                    log.WriteLine($"   ITSELF {name} {found.Total} {string.Join(',', found.Hashes)}");
+                    continue;
+                }
+                if (search) await panel.SearchAsync(adjust: true);
+                LogPanel(log, panel);
+                using var bmp = panel.Snapshot();
+                bmp.Save(Path.Combine(outDir, $"panel-{name}.png"));
+                if (panel.Result?.Listings.FirstOrDefault() is { } first)
+                {
+                    using var preview = panel.PreviewSnapshot(first);
+                    preview.Save(Path.Combine(outDir, $"preview-{name}.png"));
+                }
+                if (panel.Note != null) log.WriteLine("   note: " + panel.Note);
             }
             catch (Exception ex)
             {
                 failed++;
-                log.WriteLine("   FAILED: " + ex.Message);
+                log.WriteLine("   FAILED: " + ex);
             }
         }
         return failed == 0 ? 0 : 1;
+    }
+
+    /// <summary>Prices of currency items in the trade site's bulk exchange, next to poe.ninja's.</summary>
+    static async Task<int> TradeExchange(StreamWriter log, List<string> names)
+    {
+        var league = AppSettings.Load().League;
+        var db = await new PriceService().FetchAsync(league, includeUniques: false);
+        log.WriteLine($"{db.Entries.Count} poe.ninja prices: " + string.Join(", ", db.Entries.GroupBy(e => e.Category).Select(g => $"{g.Key} {g.Count()}")));
+        var matcher = new ItemMatcher(db);
+        double? DivineOf(string name) => matcher.Lookup(name)?.FirstOrDefault(e => !e.IsUnique)?.Divine;
+        using var trade = new TradeChecker();
+        foreach (var name in names)
+        {
+            var item = TradeItem.Parse($"Item Class: Stackable Currency\nRarity: Currency\n{name}\n--------\nStack Size: 3/20")!;
+            var quote = await trade.ExchangeAsync(name, league, DivineOf);
+            log.WriteLine(string.Create(CultureInfo.InvariantCulture, $"{name} [{item.Category}]: poe.ninja {DivineOf(name)?.ToString("0.#####") ?? "-"}, trade {quote?.Divine:0.#####} div, {quote?.Sellers} sellers, cheapest {quote?.Cheapest:0.#####}"));
+        }
+        return 0;
+    }
+
+    /// <summary>Clicks, typing and the wheel on the price check panel (off screen, without searching).</summary>
+    static async Task<int> PanelTest(string outDir, StreamWriter log, string file)
+    {
+        var settings = AppSettings.Load();
+        using var trade = new TradeChecker();
+        using var panel = new PricePanel(trade, settings, () => settings.League, _ => null);
+        var item = TradeItem.Parse(File.ReadAllText(file))!;
+        panel.Open(IntPtr.Zero, new Rectangle(-12000, -12000, 1920, 1080), new Point(-10500, -11500), item.Name, item.Rarity, null, null);
+        var check = await trade.CreateAsync(item, null, settings, ItemGrader.Applies(item) ? ItemGrader.Grade(item) : null);
+        panel.SetCheck(check);
+        var failed = 0;
+        void Expect(bool ok, string what)
+        {
+            if (!ok) failed++;
+            log.WriteLine($"{(ok ? "ok  " : "FAIL")} {what}");
+        }
+        // The first visible row: its label, min and max are drawn one after the other.
+        var row = check.Rows.First(r => r.Id != null && r.Value != null && (!r.Hidden || r.On));
+        var first = panel.ClickAreas.ToList().FindIndex(a => a.Width > panel.Width / 2 && a.Height >= 20 && a.Left < 20 && a.Top > 60);
+        Point At(int i) => new(panel.ClickAreas[i].Left + 15, panel.ClickAreas[i].Top + panel.ClickAreas[i].Height / 2);
+        var on = row.On;
+        panel.ClickAt(At(first));
+        Expect(row.On == !on, $"click toggles \"{row.Text}\"");
+        panel.ClickAt(At(first));
+        Expect(row.On == on, "and back");
+        var min = row.Min!.Value;
+        panel.WheelAt(At(first + 1), 1);
+        Expect(row.Min > min && row.On, $"wheel raises the min {min} -> {row.Min}");
+        panel.WheelAt(At(first + 1), -1);
+        Expect(row.Min == min, $"and lowers it {row.Min}");
+        panel.ClickAt(At(first + 1));
+        panel.TypeInto("12,5");
+        Expect(row.Min == 12.5, $"typed min {row.Min}");
+        panel.ClickAt(At(first + 2));
+        panel.TypeInto("99");
+        Expect(row.Max == 99, $"typed max {row.Max}");
+        panel.ClickAt(At(first + 1));
+        panel.TypeInto("abc");
+        Expect(row.Min == 12.5, "nonsense is ignored");
+        panel.ClickAt(At(first + 1));
+        panel.TypeInto("");
+        Expect(row.Min == null, "empty = no min");
+        var json = check.ToJson();
+        log.WriteLine(json);
+        Expect(json.Contains("\"max\":99"), "the search has the typed limit");
+        Expect(panel.Visible, "still open");
+        using (var bmp = panel.Snapshot()) bmp.Save(Path.Combine(outDir, "panel.png"));
+        panel.ClickAt(At(0));
+        Expect(!panel.Visible, "the cross closes it");
+
+        // Mouse paths, as the watchdog sees them (every 0.3 s). Item in the stash on the left, the panel 600 px away.
+        var bounds = new Rectangle(700, 20, 460, 800);
+        var start = new Point(60, 400);
+        double? ClosesAfter(Func<double, Point> mouse, bool used = false, bool editing = false, double timeout = 20)
+        {
+            var t0 = new DateTime(2026, 1, 1);
+            var watch = new PanelWatch(start) { HideAt = t0.AddSeconds(timeout) };
+            for (var i = 0; i <= 200; i++)
+                if (watch.Done(t0.AddSeconds(i * 0.3), mouse(i * 0.3), bounds, 1, used, editing)) return Math.Round(i * 0.3, 1);
+            return null;
+        }
+        void Closes(string what, double? closes, bool ok) => Expect(ok, $"{what}: {(closes is { } c ? $"closes after {c.ToString(CultureInfo.InvariantCulture)} s" : "stays")}");
+        var r1 = ClosesAfter(_ => start);
+        Closes("mouse stays on the item", r1, r1 == 20.1);
+        var r2 = ClosesAfter(t => t < 0.9 ? start : new Point(1500, 900));
+        Closes("mouse goes elsewhere", r2, r2 is > 0.9 and <= 2.1);
+        var r3 = ClosesAfter(t => new Point((int)Math.Min(900, 60 + t * 150), 400));
+        Closes("slowly from the item to the panel, stays on it", r3, r3 == null);
+        var r4 = ClosesAfter(t => t < 3 ? new Point(900, 400) : new Point(1500, 900));
+        Closes("brushes the panel, then leaves at 3 s", r4, r4 is >= 3 and <= 4.2);
+        var r5 = ClosesAfter(t => t < 3 ? new Point(900, 400) : new Point(1500, 900), used: true);
+        Closes("used the filters, then leaves at 3 s", r5, r5 is >= 6.9 and <= 7.8);
+        var r6 = ClosesAfter(_ => new Point(1500, 900), editing: true);
+        Closes("typing a number with the mouse away", r6, r6 == null);
+        return failed;
+    }
+
+    static void LogPanel(StreamWriter log, PricePanel panel)
+    {
+        foreach (var r in panel.Check!.Rows)
+            log.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"   [{(r.On ? "x" : r.Hidden ? "." : " ")}] {r.Text,-58} {r.Tag,-11} {r.Tier,-5} min {r.Min,7} max {r.Max,5}  w{r.Weight:0.#} {r.Id ?? "NOT FOUND"}{(r.Inverted ? " (inverted)" : "")}"));
+        if (panel.Result is not { } result) return;
+        log.WriteLine($"   {result.Total} listed, estimate {result.Estimate} div, {result.Url}");
+        log.WriteLine("   offers: " + string.Join(" | ", result.Listings.Select(l => $"{l.Price} ilvl {l.ItemLevel} {l.Age} {l.Seller}{(l.Instant ? " (instant)" : "")}")));
+    }
+
+    /// <summary>
+    /// Checks the reading of mods against the trade site itself: real offers of each category (armour.boots ...) come
+    /// with their mods and the site's own stat ids. Saves the raw answers.
+    /// </summary>
+    static async Task<int> TradeCorpus(string outDir, StreamWriter log, List<string> categories)
+    {
+        var league = AppSettings.Load().League;
+        using var trade = new TradeChecker();
+        var (stats, api) = await trade.OpenAsync();
+        foreach (var category in categories)
+        {
+            var query = "{\"query\":{\"status\":{\"option\":\"any\"},\"stats\":[{\"type\":\"and\",\"filters\":[]}],\"filters\":{\"type_filters\":{\"filters\":{" +
+                        $"\"category\":{{\"option\":\"{category}\"}},\"rarity\":{{\"option\":\"{(category.StartsWith("unique:") ? "unique" : "rare")}\"}}}}}}," +
+                        "\"trade_filters\":{\"filters\":{\"price\":{\"option\":\"divine\",\"min\":2}}}}},\"sort\":{\"price\":\"asc\"}}";
+            var r = await api.PostAsync("search", $"/api/trade2/search/poe2/{Uri.EscapeDataString(league)}", query.Replace("unique:", ""));
+            if (r.Status != 200) { log.WriteLine($"{category}: HTTP {r.Status} {r.Body}"); continue; }
+            using var found = JsonDocument.Parse(r.Body);
+            var id = found.RootElement.GetProperty("id").GetString();
+            var hashes = found.RootElement.GetProperty("result").EnumerateArray().Select(e => e.GetString()).Take(10);
+            var f = await api.GetAsync("fetch", $"/api/trade2/fetch/{string.Join(',', hashes)}?query={id}&realm=poe2");
+            File.WriteAllText(Path.Combine(outDir, category.Replace(':', '-') + ".json"), f.Body);
+            log.WriteLine($"{category}: {found.RootElement.GetProperty("total")} listed, fetch HTTP {f.Status}, {f.Body.Length} chars");
+        }
+        log.WriteLine($"{stats.Count} stats");
+        return 0;
+    }
+
+    /// <summary>Reforging Bench odds for the named items (all catalysts when none), from the cached poe.ninja prices.</summary>
+    static int ReforgeTest(string outDir, StreamWriter log, List<string> names)
+    {
+        var settings = AppSettings.Load();
+        if (PriceCache.Load(settings.League) is not { } db) { log.WriteLine("no cached prices"); return 1; }
+        var (deals, thin) = Reforge.FixedDeals(db, settings.LowTradeVolume);
+        log.WriteLine($"fixed deals: {deals.Count}, thin {thin}");
+        foreach (var d in deals)
+            log.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"  {d.Count}x {d.From.Name} ({d.From.Divine:0.####}, vol {d.From.Volume:0.#}) -> {d.To.Name} ({d.To.Divine:0.####}, vol {d.To.Volume:0.#})  profit {d.Profit:0.###}"));
+        var screen = new Rectangle(0, 0, 1920, 1080);
+        using (var bmp = new Bitmap(screen.Width, screen.Height))
+        {
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.FromArgb(40, 44, 40));
+                OverlayRenderer.DrawPanel(g, Point.Empty, bmp.Size, ReportPanels.Reforge(db, settings, screen));
+            }
+            bmp.Save(Path.Combine(outDir, "reforge.png"));
+        }
+        var items = names.Count > 0 ? names : db.Entries.Where(e => e.Name.EndsWith(" Catalyst", StringComparison.Ordinal)).Select(e => e.Name).ToList();
+        foreach (var name in items)
+        {
+            var e = db.Entries.FirstOrDefault(x => x.Name == name);
+            if (e == null || Reforge.For(e, db) is not { } o) { log.WriteLine($"{name}: no reforge pool"); continue; }
+            log.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"{name,-30} {e.Divine,7:0.###} div  roll {o.Cost,6:0.###}  pool {o.Outcomes}  floor {o.Floor:0.###}  even {o.EvenValue:0.###}  cheapest {o.CheapestInput?.Name} {o.CheapestInput?.Divine:0.###}"));
+            foreach (var h in o.Hits) log.WriteLine(string.Create(CultureInfo.InvariantCulture, $"      {h.Short,-14} {h.Entry.Divine,7:0.###}  pays {h.PaysFor:0.#} rolls"));
+        }
+        return 0;
     }
 
     /// <summary>Grades copied item texts (files) the way the price check does, offline.</summary>
@@ -639,19 +857,6 @@ internal static class SelfTest
                     browser.DrawToBitmap(shot, new Rectangle(Point.Empty, browser.Size));
                     shot.Save(Path.Combine(outDir, "trade-browser.png"));
                     log.WriteLine($"trade browser form: {browser.Size}");
-                }
-
-                // The trade price label, as it looks with a result.
-                var demo = new TradeResult { Total = 750, Url = "https://www.pathofexile.com/trade2/search/poe2/Standard/x" };
-                foreach (var d in new[] { 3.0, 3, 3.2, 4, 5, 5, 5.5 }) demo.Prices.Add((d, $"{d} divine"));
-                demo.Filters.AddRange(new[] { "any gloves base", "ES \u2265 223", "\u226513% increased Rarity of Items found", "ele res \u2265 28%" });
-                var label = LabelBuilder.ForTrade(new Point(40, 40), "Oblivion Vise", null, null, new AppSettings(), demo, null);
-                using (var canvas = new Bitmap(520, 300))
-                using (var g = Graphics.FromImage(canvas))
-                {
-                    g.Clear(Color.FromArgb(40, 60, 70));
-                    OverlayRenderer.Draw(g, Point.Empty, canvas.Size, new[] { label });
-                    canvas.Save(Path.Combine(outDir, "trade-label.png"));
                 }
 
                 var settings = AppSettings.Load();

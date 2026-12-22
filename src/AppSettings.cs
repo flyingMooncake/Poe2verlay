@@ -69,13 +69,18 @@ public sealed class AppSettings
 
     /// <summary>Shows / hides the trade browser overlay (pathofexile.com/trade2 in a WebView2).</summary>
     public string TradeBrowserHotkey { get; set; } = "Ctrl+T";
+    /// <summary>Reforging Bench deals that pay now (not Ctrl+R: Ctrl+skill key is the game's second skill bar).</summary>
+    public string ReforgeHotkey { get; set; } = "Ctrl+F4";
     /// <summary>Last position of the trade browser ("x,y,w,h", empty = default).</summary>
     public string TradeBrowserBounds { get; set; } = "";
     /// <summary>The price check also searches the trade site for what poe.ninja doesn't price (rares, gems, bases...).</summary>
     public bool TradePriceCheck { get; set; } = true;
     /// <summary>Sellers to search: "available" (instant buyout + in person), "securable", "online", "any".</summary>
     public string TradeStatus { get; set; } = "available";
-    /// <summary>The price check copies with Ctrl+Alt+C (mod tiers). Off: the Alt flashes the ground item labels.</summary>
+    /// <summary>
+    /// The price check copies with Ctrl+Alt+C: mod tiers, roll ranges, prefixes and suffixes. Off: Alt is also the game's
+    /// "pin popups" key, so the item's window can stay on the screen.
+    /// </summary>
     public bool ItemAdvancedCopy { get; set; }
     /// <summary>Magic / rare items: the grade (S, A, B, C) from which the price check searches the trade site.</summary>
     public string TradeSearchFromGrade { get; set; } = "C";
@@ -84,7 +89,7 @@ public sealed class AppSettings
     /// <summary>Rare items: how many of their most important stats become search filters.</summary>
     public int TradeMaxStats { get; set; } = 4;
     /// <summary>Rare items: a filter asks for at least this share of the rolled value.</summary>
-    public int TradeMinPercent { get; set; } = 85;
+    public int TradeMinPercent { get; set; } = 90;
     /// <summary>poe.ninja character link: the build whose priorities pick the stats a price check searches for.</summary>
     public string BuildProfileUrl { get; set; } = "";
     /// <summary>Load the Better Trading extension (Chrome Web Store) into the trade browser.</summary>
@@ -97,7 +102,7 @@ public sealed class AppSettings
 
     /// <summary>Bumped when defaults saved by an older version must be replaced.</summary>
     public int Version { get; set; }
-    const int CurrentVersion = 3;
+    const int CurrentVersion = 5;
 
     public static string Dir => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "poe2verlay");
@@ -124,6 +129,9 @@ public sealed class AppSettings
                 }
                 // The rumour ratings moved from Jestra1220's Google Sheet (stale) to poe.gnejs.app.
                 if (s.Version < 3 && s.RumourSheet == RumourBook.OldSheet) s.RumourSheet = RumourBook.DefaultSheet;
+                // The price check panel compares defences and damage at maximum quality.
+                if (s.Version < 4 && s.TradeMinPercent == 85) s.TradeMinPercent = new AppSettings().TradeMinPercent;
+                if (s.Version < 5) s.ItemAdvancedCopy = false; // was on in version 4: it pinned the item's window
                 s.Version = CurrentVersion;
                 return s;
             }
@@ -140,7 +148,7 @@ public sealed class AppSettings
         try
         {
             Directory.CreateDirectory(Dir);
-            File.WriteAllText(FilePath, JsonSerializer.Serialize(this, Json));
+            AtomicFile.WriteAllText(FilePath, JsonSerializer.Serialize(this, Json));
         }
         catch (Exception ex)
         {

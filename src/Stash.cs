@@ -41,7 +41,7 @@ internal static class StashStore
         try
         {
             Directory.CreateDirectory(AppSettings.Dir);
-            File.WriteAllText(FilePath, JsonSerializer.Serialize(tabs));
+            AtomicFile.WriteAllText(FilePath, JsonSerializer.Serialize(tabs));
         }
         catch (Exception ex)
         {
@@ -90,6 +90,7 @@ internal static class StashStore
         ["Ritual"] = new[] { "ritual", "omen", "omens" },
         ["Expedition"] = new[] { "expedition", "logbook", "logbooks", "verisium" },
         ["Verisium"] = new[] { "expedition", "verisium", "alloy", "alloys" },
+        ["Forgemarks"] = new[] { "forgemark", "forgemarks", "bloodmark", "bloodmarks" },
         ["Fragments"] = new[] { "fragment", "fragments", "frags" },
         ["Breach"] = new[] { "breach", "catalyst", "catalysts" },
         ["Delirium"] = new[] { "delirium", "delirious", "liquid" },

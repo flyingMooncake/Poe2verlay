@@ -176,7 +176,7 @@ internal sealed class RunTracker
         try
         {
             Directory.CreateDirectory(AppSettings.Dir);
-            File.WriteAllText(CurrentPath, JsonSerializer.Serialize(snapshot));
+            AtomicFile.WriteAllText(CurrentPath, JsonSerializer.Serialize(snapshot));
         }
         catch (Exception ex)
         {

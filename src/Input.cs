@@ -84,10 +84,11 @@ internal sealed class KeyboardHook : IDisposable
 internal sealed class ClickWatcher : IDisposable
 {
     readonly Native.LowLevelKeyboardProc _proc;
-    readonly Action _onClick;
+    readonly Action<Point> _onClick;
     IntPtr _hook;
 
-    public ClickWatcher(Action onClick)
+    /// <param name="onClick">Gets the place of the click, in screen coordinates.</param>
+    public ClickWatcher(Action<Point> onClick)
     {
         _onClick = onClick;
         _proc = Callback;
@@ -100,7 +101,7 @@ internal sealed class ClickWatcher : IDisposable
         if (nCode >= 0 && (int)wParam is Native.WM_LBUTTONDOWN or Native.WM_RBUTTONDOWN)
         {
             var info = Marshal.PtrToStructure<Native.MSLLHOOKSTRUCT>(lParam);
-            if ((info.flags & Native.LLMHF_INJECTED) == 0) _onClick();
+            if ((info.flags & Native.LLMHF_INJECTED) == 0) _onClick(new Point(info.pt.X, info.pt.Y));
         }
         return Native.CallNextHookEx(_hook, nCode, wParam, lParam);
     }

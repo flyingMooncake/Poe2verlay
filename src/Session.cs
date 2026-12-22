@@ -169,7 +169,7 @@ internal sealed class FarmSession
         try
         {
             Directory.CreateDirectory(AppSettings.Dir);
-            File.WriteAllText(FilePath, JsonSerializer.Serialize(_state));
+            AtomicFile.WriteAllText(FilePath, JsonSerializer.Serialize(_state));
         }
         catch (Exception ex)
         {

@@ -29,31 +29,14 @@ internal sealed partial class BuildProfile
         // https://poe.ninja/poe2/profile/{account}/{league}/character/{name}
         var m = LinkRegex().Match(link);
         if (!m.Success) throw new InvalidOperationException("not a poe.ninja character link");
-        var (account, league, name) = (m.Groups[1].Value, m.Groups[2].Value, m.Groups[3].Value);
+        var name = m.Groups[3].Value;
 
-        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd(PriceService.UserAgent);
-
-        // The profile page asks an event stream for the newest snapshot of the character, then loads that snapshot.
-        var version = -1;
-        using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20)))
-        using (var response = await http.GetAsync($"https://poe.ninja/poe2/api/events/character/{account}/{league}/{name}",
-                   HttpCompletionOption.ResponseHeadersRead, timeout.Token))
-        {
-            response.EnsureSuccessStatusCode();
-            using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(timeout.Token));
-            while (await reader.ReadLineAsync(timeout.Token) is { } line)
-            {
-                if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
-                using var data = JsonDocument.Parse(line[5..]);
-                if (!data.RootElement.TryGetProperty("version", out var v)) continue;
-                version = v.GetInt32();
-                break;
-            }
-        }
-        if (version < 0) throw new InvalidOperationException("poe.ninja has no snapshot of this character");
-
-        var json = await http.GetStringAsync($"https://poe.ninja/poe2/api/profile/characters/{account}/{league}/{name}/model/{version}");
+        // The profile page loads the newest snapshot of the character from an API that only answers browsers that
+        // passed Cloudflare ("/api/protected/.../profile/characters/{account}/{league}/{name}/model/{version}" since
+        // December 2026): open the page in a hidden browser and keep that response. Must run on the UI thread.
+        var json = await HiddenPage.CaptureAsync(link.Trim(),
+            u => u.Contains("/profile/characters/", StringComparison.Ordinal) && u.Contains("/model/", StringComparison.Ordinal),
+            TimeSpan.FromSeconds(45));
         return Parse(json, Uri.UnescapeDataString(name));
     }
 

@@ -219,7 +219,7 @@ internal sealed class TradeApi : IDisposable
     public Task<TradeResponse> GetAsync(string kind, string path) => SendAsync(kind, "GET", path, null);
     public Task<TradeResponse> PostAsync(string kind, string path, string json) => SendAsync(kind, "POST", path, json);
 
-    /// <param name="kind">Rate limit bucket: "search", "fetch" or "data".</param>
+    /// <param name="kind">Rate limit bucket: "search", "exchange", "fetch" or "data".</param>
     async Task<TradeResponse> SendAsync(string kind, string method, string path, string? body)
     {
         await EnsureReadyAsync();
@@ -271,7 +271,7 @@ internal sealed class TradeApi : IDisposable
     }
 
     /// <summary>Never seen: off screen, no taskbar entry, no focus, not in screen captures.</summary>
-    sealed class HostForm : Form
+    internal sealed class HostForm : Form
     {
         public HostForm()
         {
@@ -317,7 +317,7 @@ internal sealed class TradeRateLimiter
         if (!_buckets.TryGetValue(kind, out var b))
         {
             // Until the site has told us its limits: conservative guesses.
-            b = new Bucket { Rules = kind == "search" ? new() { (4, 10), (12, 60) } : new() { (8, 10) } };
+            b = new Bucket { Rules = kind is "search" or "exchange" ? new() { (4, 10), (12, 60) } : new() { (8, 10) } };
             _buckets[kind] = b;
         }
         return b;
@@ -391,5 +391,42 @@ internal sealed class TradeRateLimiter
             b.Rules = rules;
             Log.Write($"trade rate limits ({kind}): " + string.Join(", ", rules.Select(r => $"{r.Item1} per {r.Item2} s")));
         }
+    }
+}
+
+/// <summary>
+/// A response that a page requests by itself, read from a hidden WebView2 opened on that page. For sites whose API
+/// answers only browsers that passed Cloudflare (poe.ninja's character models).
+/// </summary>
+internal static class HiddenPage
+{
+    public static async Task<string> CaptureAsync(string url, Func<string, bool> match, TimeSpan timeout)
+    {
+        using var host = new TradeApi.HostForm();
+        using var view = new WebView2 { Dock = DockStyle.Fill };
+        host.Controls.Add(view);
+        host.Show(); // off screen; a WebView2 needs a live window
+        await view.EnsureCoreWebView2Async(await TradeWeb.EnvironmentAsync());
+        var core = view.CoreWebView2;
+        var result = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        core.WebResourceResponseReceived += async (_, e) =>
+        {
+            if (result.Task.IsCompleted || e.Response.StatusCode != 200 || !match(e.Request.Uri)) return;
+            try
+            {
+                using var stream = await e.Response.GetContentAsync();
+                if (stream == null) return;
+                using var reader = new StreamReader(stream);
+                result.TrySetResult(await reader.ReadToEndAsync());
+            }
+            catch (Exception ex)
+            {
+                result.TrySetException(ex);
+            }
+        };
+        core.Navigate(url);
+        if (await Task.WhenAny(result.Task, Task.Delay(timeout)) != result.Task)
+            throw new InvalidOperationException($"{new Uri(url).Host} did not send the data in {timeout.TotalSeconds:0} s (page: '{core.DocumentTitle}')");
+        return await result.Task;
     }
 }

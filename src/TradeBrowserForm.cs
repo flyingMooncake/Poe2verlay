@@ -119,9 +119,10 @@ internal sealed class TradeBrowserForm : Form
     }
 
     /// <summary>Shows the browser on top of the game with the keyboard, on <paramref name="url"/> when given.</summary>
-    public async Task ShowBrowserAsync(string? url)
+    /// <param name="game">The game's window, when something of ours is in front of it.</param>
+    public async Task ShowBrowserAsync(string? url, IntPtr game = default)
     {
-        var game = GameWindow.ForegroundPoe();
+        if (game == IntPtr.Zero) game = GameWindow.ForegroundPoe();
         if (game != IntPtr.Zero) _game = game;
         if (!Visible) Show();
         Native.ForceForeground(Handle);

@@ -3,7 +3,7 @@ namespace Poe2Verlay;
 internal sealed class SettingsForm : Form
 {
     readonly ComboBox _league = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 240 };
-    readonly HotkeyBox _scanKey = new(), _itemKey = new(), _autoKey = new(), _runStartKey = new(), _runEndKey = new(), _windowKey = new(), _stashKey = new(), _sessionKey = new(), _shotKey = new(), _browserKey = new();
+    readonly HotkeyBox _scanKey = new(), _itemKey = new(), _autoKey = new(), _runStartKey = new(), _runEndKey = new(), _windowKey = new(), _stashKey = new(), _sessionKey = new(), _shotKey = new(), _browserKey = new(), _reforgeKey = new();
     readonly CheckBox _onlyInGame = Check("Hotkeys only work while Path of Exile 2 is focused");
     readonly CheckBox _auto = Check("Auto-scan the screen while the game is focused (uses more CPU)");
     readonly NumericUpDown _interval = Num(300, 20000, 0, 100);
@@ -26,7 +26,7 @@ internal sealed class SettingsForm : Form
     readonly NumericUpDown _sellAbove = Num(0, 10000, 1, 1);
     readonly NumericUpDown _tradePercent = Num(50, 100, 0, 5);
     readonly TextBox _buildLink = new() { Width = 320, PlaceholderText = "https://poe.ninja/poe2/profile/.../character/..." };
-    readonly CheckBox _advancedCopy = Check("Price check: copy with Ctrl+Alt+C (mod tiers; the Alt flashes the ground item labels)");
+    readonly CheckBox _advancedCopy = Check("Price check: copy with Ctrl+Alt+C (mod tiers; Alt can leave the item window pinned in game)");
     readonly CheckBox _betterTrading = Check("Trade browser: load the Better Trading extension (from the Chrome Web Store)");
 
     static readonly (string Id, string Text)[] TradeStatuses =
@@ -103,6 +103,7 @@ internal sealed class SettingsForm : Form
         _uniques.Checked = settings.IncludeUniques;
         _debug.Checked = settings.SaveDebug;
         _browserKey.Value = Hotkey.Parse(settings.TradeBrowserHotkey);
+        _reforgeKey.Value = Hotkey.Parse(settings.ReforgeHotkey);
         _tradeCheck.Checked = settings.TradePriceCheck;
         _tradeStatus.Items.AddRange(TradeStatuses.Select(t => (object)t.Text).ToArray());
         _tradeStatus.SelectedIndex = Math.Max(0, Array.FindIndex(TradeStatuses, t => t.Id == settings.TradeStatus));
@@ -127,6 +128,7 @@ internal sealed class SettingsForm : Form
         Row("Session pauses after idle (s)", _idle);
         Row("Screenshot with overlay", _shotKey);
         Row("Trade browser (overlay)", _browserKey);
+        Row("Reforge profits (overlay)", _reforgeKey);
         Full(_onlyInGame);
         Full(_auto);
         Row("Auto-scan every (ms)", _interval);
@@ -208,6 +210,7 @@ internal sealed class SettingsForm : Form
         r.IncludeUniques = _uniques.Checked;
         r.SaveDebug = _debug.Checked;
         r.TradeBrowserHotkey = Hotkey.Format(_browserKey.Value);
+        r.ReforgeHotkey = Hotkey.Format(_reforgeKey.Value);
         r.TradePriceCheck = _tradeCheck.Checked;
         r.TradeStatus = TradeStatuses[Math.Max(0, _tradeStatus.SelectedIndex)].Id;
         r.TradeMaxStats = (int)_tradeStats.Value;

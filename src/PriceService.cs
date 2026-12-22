@@ -24,7 +24,7 @@ public sealed class PriceEntry
 public sealed class PriceDb
 {
     /// <summary>Bumped when cached files miss data the current code needs.</summary>
-    public const int CurrentVersion = 2;
+    public const int CurrentVersion = 3;
     public int Version { get; set; }
     public string League { get; set; } = "";
     public DateTime UpdatedUtc { get; set; }
@@ -38,7 +38,7 @@ public sealed class PriceService
     static readonly string[] ExchangeTypes =
     {
         "Currency", "Fragments", "Abyss", "UncutGems", "LineageSupportGems", "Essences", "SoulCores",
-        "Idols", "Runes", "Ritual", "Expedition", "Delirium", "Breach", "Verisium",
+        "Idols", "Runes", "Ritual", "Expedition", "Delirium", "Breach", "Verisium", "Forgemarks",
     };
 
     static readonly string[] UniqueTypes =
@@ -241,7 +241,7 @@ internal static class PriceCache
         {
             var path = PathFor(db.League);
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            File.WriteAllText(path, JsonSerializer.Serialize(db));
+            AtomicFile.WriteAllText(path, JsonSerializer.Serialize(db));
         }
         catch (Exception ex)
         {
